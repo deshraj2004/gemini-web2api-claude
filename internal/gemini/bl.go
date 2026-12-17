@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -29,6 +30,9 @@ func FetchLatestBL(client Requester) (string, error) {
 // FetchSessionParams fetches the Gemini frontend page and extracts the latest BL
 // identifier and, when authenticated cookies are supplied, the SNlM0e XSRF token.
 func FetchSessionParams(client Requester, cookieHeader, authUser string) (string, string, error) {
+	if client == nil {
+		return "", "", fmt.Errorf("HTTP client is nil")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -47,6 +51,24 @@ func FetchSessionParams(client Requester, cookieHeader, authUser string) (string
 		return "", "", fmt.Errorf("BL fetch request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusMovedPermanently {
+		loc := resp.Header.Get("Location")
+		if strings.Contains(loc, "accounts.google.com") || strings.Contains(loc, "ServiceLogin") {
+			return "", "", &UpstreamError{
+				Status: http.StatusUnauthorized,
+				Kind:   "auth",
+				Msg:    fmt.Sprintf("BL fetch redirected to login (%s); check or refresh cookies", loc),
+			}
+		}
+	}
+	if resp.StatusCode >= 400 {
+		return "", "", &UpstreamError{
+			Status: resp.StatusCode,
+			Kind:   "http",
+			Msg:    fmt.Sprintf("BL fetch HTTP %d", resp.StatusCode),
+		}
+	}
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {

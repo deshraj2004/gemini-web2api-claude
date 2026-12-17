@@ -20,6 +20,10 @@ var trackedRotateCookies = map[string]bool{
 }
 
 func RotateAccountCookies(requester Requester, cache *CookieCache) (int, error) {
+	return RotateAccountCookiesWithContext(context.Background(), requester, cache)
+}
+
+func RotateAccountCookiesWithContext(ctx context.Context, requester Requester, cache *CookieCache) (int, error) {
 	if requester == nil || cache == nil {
 		return 0, nil
 	}
@@ -28,7 +32,16 @@ func RotateAccountCookies(requester Requester, cache *CookieCache) (int, error) 
 		return 0, err
 	}
 
-	req, err := http.NewRequest("POST", rotateCookiesURL, strings.NewReader(rotateCookiesPayload))
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "POST", rotateCookiesURL, strings.NewReader(rotateCookiesPayload))
 	if err != nil {
 		return 0, err
 	}
@@ -97,7 +110,7 @@ func (c *Client) StartCookieRefresher(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(30 * time.Second):
-			c.rotateAllOnce()
+			c.rotateAllOnce(ctx)
 		}
 
 		ticker := time.NewTicker(interval)
@@ -107,26 +120,74 @@ func (c *Client) StartCookieRefresher(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				c.rotateAllOnce()
+				c.rotateAllOnce(ctx)
 			}
 		}
 	}()
 }
 
-func (c *Client) rotateAllOnce() {
+func (c *Client) rotateAllOnce(ctx context.Context) {
 	for i, cc := range c.allAccountCaches() {
+		if ctx.Err() != nil {
+			return
+		}
 		if cc == nil || cc.File() == "" {
 			continue
 		}
-		n, err := RotateAccountCookies(c.HTTP, cc)
+		n, err := RotateAccountCookiesWithContext(ctx, c.HTTP, cc)
 		if err != nil {
-			if c.Logf != nil {
-				c.Logf("Cookie auto-refresh account #%d (%s): %v", i+1, cc.File(), err)
-			}
+			c.logf("Cookie auto-refresh account #%d (%s): %v", i+1, cc.File(), err)
 			continue
 		}
-		if n > 0 && c.Logf != nil {
-			c.Logf("Cookie auto-refreshed account #%d (%s): updated %d token(s)", i+1, cc.File(), n)
+		if n > 0 {
+			c.logf("Cookie auto-refreshed account #%d (%s): updated %d token(s)", i+1, cc.File(), n)
 		}
 	}
+}
+
+// RefreshStartupIfNeeded synchronously rotates the active account's cookies,
+// refreshes session params (BL + SNlM0e), and re-runs otAQ7b model discovery
+// once at startup when cookies are loaded but account capacity <= 1 or no XSRF
+// token is available. It returns whether a refresh was attempted and any
+// non-fatal error encountered.
+func (c *Client) RefreshStartupIfNeeded(ctx context.Context) (bool, error) {
+	if c == nil || c.HTTP == nil {
+		return false, nil
+	}
+	if !c.HasValidCookies() {
+		return false, nil
+	}
+	if c.AccountCapacity() >= 2 && c.HasXSRF() {
+		return false, nil
+	}
+	cc := c.activeCookieCache()
+	if cc == nil || cc.File() == "" {
+		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	updated, err := RotateAccountCookiesWithContext(ctx, c.HTTP, cc)
+	if err != nil {
+		c.logf("Startup cookie refresh failed for %q: %v", cc.File(), err)
+		return true, err
+	}
+	if updated > 0 {
+		c.logf("Startup cookie refresh updated %d token(s) for %q", updated, cc.File())
+	}
+
+	var blErr error
+	if _, _, err := c.UpdateBLIfNeeded(); err != nil {
+		blErr = err
+		c.logf("Startup session param refresh after cookie rotation failed (non-fatal): %v", err)
+	}
+
+	if err := c.ensureModelsDiscovered(true); err != nil {
+		return true, err
+	}
+	if blErr != nil && !c.HasXSRF() {
+		return true, blErr
+	}
+	return true, nil
 }

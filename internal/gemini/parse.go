@@ -10,7 +10,7 @@ import (
 var (
 	reCodeExec    = regexp.MustCompile(`(?s)\x60\x60\x60(?:python|javascript|text)\?code_(?:reference|stdout)&code_event_index=\d+\n.*?\x60\x60\x60\n?`)
 	reCardContent = regexp.MustCompile(`http://googleusercontent\.com/card_content/\d+\n?`)
-	reBardError   = regexp.MustCompile(`BardErrorInfo\s*\[(\d+)\]`)
+	reBardError   = regexp.MustCompile(`BardErrorInfo\s*\[(-?\d+)\]`)
 )
 
 func CleanText(text string, strip bool) string {
@@ -38,69 +38,92 @@ func ExtractTextsFromLine(line string) []string {
 }
 
 func ExtractLineResult(line string) ([]string, SessionMeta) {
+	texts, meta, _ := extractLineResult(line)
+	return texts, meta
+}
+
+func extractLineResult(line string) ([]string, SessionMeta, error) {
 	var meta SessionMeta
-	if !strings.Contains(line, `"wrb.fr"`) || len(line) < 200 {
-		return nil, meta
+	if !strings.Contains(line, `"wrb.fr"`) {
+		return nil, meta, nil
 	}
 
 	var arr []any
 	if err := json.Unmarshal([]byte(line), &arr); err != nil || len(arr) == 0 {
-		return nil, meta
-	}
-
-	firstElem, ok := arr[0].([]any)
-	if !ok || len(firstElem) < 3 {
-		return nil, meta
-	}
-
-	innerStr, ok := firstElem[2].(string)
-	if !ok || len(innerStr) < 50 {
-		return nil, meta
-	}
-
-	var inner []any
-	if err := json.Unmarshal([]byte(innerStr), &inner); err != nil {
-		return nil, meta
-	}
-
-	if len(inner) > 1 {
-		if ids, ok := inner[1].([]any); ok && len(ids) >= 2 {
-			meta.CID, _ = ids[0].(string)
-			meta.RID, _ = ids[1].(string)
-		}
-	}
-
-	if len(inner) <= 4 || inner[4] == nil {
-		return nil, meta
-	}
-
-	parts, ok := inner[4].([]any)
-	if !ok {
-		return nil, meta
+		return nil, meta, nil
 	}
 
 	var texts []string
-	for _, part := range parts {
-		partList, ok := part.([]any)
+	var frameErr error
+
+	for _, elem := range arr {
+		elemList, ok := elem.([]any)
+		if !ok || len(elemList) < 3 {
+			continue
+		}
+		tag, _ := elemList[0].(string)
+		if tag != "wrb.fr" {
+			continue
+		}
+
+		innerStr, ok := elemList[2].(string)
+		if !ok || innerStr == "" {
+			if len(elemList) > 5 && elemList[5] != nil && frameErr == nil {
+				frameErr = fmt.Errorf("gemini upstream error frame: %v", elemList[5])
+			}
+			continue
+		}
+
+		var inner []any
+		if err := json.Unmarshal([]byte(innerStr), &inner); err != nil {
+			continue
+		}
+
+		if len(inner) > 1 {
+			if ids, ok := inner[1].([]any); ok && len(ids) >= 2 {
+				if cid, _ := ids[0].(string); cid != "" {
+					meta.CID = cid
+				}
+				if rid, _ := ids[1].(string); rid != "" {
+					meta.RID = rid
+				}
+			}
+		}
+
+		if len(inner) <= 4 || inner[4] == nil {
+			continue
+		}
+
+		parts, ok := inner[4].([]any)
 		if !ok {
 			continue
 		}
-		if meta.RCID == "" && len(partList) > 0 {
-			meta.RCID, _ = partList[0].(string)
-		}
-		if len(partList) > 1 && partList[1] != nil {
-			tList, ok := partList[1].([]any)
-			if ok {
-				for _, t := range tList {
-					if str, ok := t.(string); ok && str != "" {
-						texts = append(texts, str)
+
+		for _, part := range parts {
+			partList, ok := part.([]any)
+			if !ok {
+				continue
+			}
+			if meta.RCID == "" && len(partList) > 0 {
+				meta.RCID, _ = partList[0].(string)
+			}
+			if len(partList) > 1 && partList[1] != nil {
+				tList, ok := partList[1].([]any)
+				if ok {
+					for _, t := range tList {
+						if str, ok := t.(string); ok && str != "" {
+							texts = append(texts, str)
+						}
 					}
 				}
 			}
 		}
 	}
 
-	return texts, meta
+	if len(texts) == 0 && frameErr != nil {
+		return nil, meta, frameErr
+	}
+	return texts, meta, nil
 }
 
 func IsBardError(raw string) (string, bool) {
@@ -123,9 +146,13 @@ func ExtractResponseWithMeta(raw string) (string, SessionMeta, error) {
 
 	var lastText string
 	var meta SessionMeta
+	var firstFrameErr error
 	lines := strings.Split(raw, "\n")
 	for _, line := range lines {
-		texts, lineMeta := ExtractLineResult(line)
+		texts, lineMeta, frameErr := extractLineResult(line)
+		if frameErr != nil && firstFrameErr == nil {
+			firstFrameErr = frameErr
+		}
 		if lineMeta.CID != "" {
 			meta.CID = lineMeta.CID
 		}
@@ -142,5 +169,13 @@ func ExtractResponseWithMeta(raw string) (string, SessionMeta, error) {
 		}
 	}
 
-	return CleanText(lastText, true), meta, nil
+	cleaned := CleanText(lastText, true)
+	if cleaned == "" {
+		if firstFrameErr != nil {
+			return "", meta, firstFrameErr
+		}
+		return "", meta, fmt.Errorf("gemini upstream returned empty response")
+	}
+
+	return cleaned, meta, nil
 }

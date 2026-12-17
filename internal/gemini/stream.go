@@ -20,8 +20,20 @@ func (p *StreamParser) Meta() SessionMeta {
 	return p.meta
 }
 
+func (p *StreamParser) Text() string {
+	return p.prevText
+}
+
 func (p *StreamParser) ResetBuffer() {
 	p.buf = ""
+}
+
+func (p *StreamParser) Flush() ([]string, error) {
+	if strings.TrimSpace(p.buf) == "" {
+		p.buf = ""
+		return nil, nil
+	}
+	return p.Feed("\n")
 }
 
 func (p *StreamParser) Feed(chunk string) ([]string, error) {
@@ -39,7 +51,10 @@ func (p *StreamParser) Feed(chunk string) ([]string, error) {
 		line := p.buf[:idx]
 		p.buf = p.buf[idx+1:]
 
-		texts, lineMeta := ExtractLineResult(line)
+		texts, lineMeta, frameErr := extractLineResult(line)
+		if frameErr != nil {
+			return nil, frameErr
+		}
 		if lineMeta.CID != "" {
 			p.meta.CID = lineMeta.CID
 		}

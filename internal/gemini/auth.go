@@ -39,7 +39,7 @@ func NewCookieCache(file string) *CookieCache {
 }
 
 func (c *CookieCache) Load() (CookieInfo, error) {
-	if c.file == "" {
+	if c == nil || c.file == "" {
 		return CookieInfo{}, nil
 	}
 
@@ -169,11 +169,15 @@ func parseCookieContent(content string) (CookieInfo, error) {
 	if info.SAPISID == "" && info.Cookie != "" {
 		for _, pair := range strings.Split(info.Cookie, ";") {
 			parts := strings.SplitN(strings.TrimSpace(pair), "=", 2)
-			if len(parts) == 2 && parts[0] == "SAPISID" {
-				info.SAPISID = parts[1]
+			if len(parts) == 2 && strings.TrimSpace(parts[0]) == "SAPISID" {
+				info.SAPISID = strings.TrimSpace(parts[1])
 				break
 			}
 		}
+	}
+
+	if strings.TrimSpace(info.Cookie) == "" {
+		return CookieInfo{}, fmt.Errorf("cookie file contains no usable Google cookies")
 	}
 
 	return info, nil
@@ -269,7 +273,7 @@ func (c *CookieCache) UpdateCookies(updates map[string]string) (bool, error) {
 
 	rawBytes, err := os.ReadFile(c.file)
 	if err != nil {
-		return true, nil
+		return true, err
 	}
 	trimmed := strings.TrimSpace(string(rawBytes))
 	var outBytes []byte
@@ -277,19 +281,19 @@ func (c *CookieCache) UpdateCookies(updates map[string]string) (bool, error) {
 	case strings.HasPrefix(trimmed, "{"):
 		var obj map[string]any
 		if err := json.Unmarshal(rawBytes, &obj); err != nil {
-			return true, nil
+			return true, err
 		}
 		obj["cookie"] = newCookieStr
 		outBytes, err = json.MarshalIndent(obj, "", "  ")
 		if err != nil {
-			return true, nil
+			return true, err
 		}
 		outBytes = append(outBytes, '\n')
 	case strings.HasPrefix(trimmed, "["):
 		// Cookie-Editor JSON array: update matching entries in place.
 		var arr []map[string]any
 		if err := json.Unmarshal(rawBytes, &arr); err != nil {
-			return true, nil
+			return true, err
 		}
 		seen := make(map[string]bool)
 		for _, item := range arr {
@@ -311,7 +315,7 @@ func (c *CookieCache) UpdateCookies(updates map[string]string) (bool, error) {
 		}
 		outBytes, err = json.MarshalIndent(arr, "", "  ")
 		if err != nil {
-			return true, nil
+			return true, err
 		}
 		outBytes = append(outBytes, '\n')
 	default:

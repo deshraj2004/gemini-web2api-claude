@@ -38,11 +38,13 @@ func BuildBody(prompt string, modelID, thinkMode int, fileRefs []string, extra m
 func BuildBodyWithMeta(prompt string, modelID, thinkMode int, fileRefs []string, extra map[int]any, cfg config.Config, meta SessionMeta) string {
 	inner := make([]any, GeminiPayloadSize)
 
-	if len(fileRefs) > 0 {
-		refs := make([]any, len(fileRefs))
-		for i, ref := range fileRefs {
-			refs[i] = []any{nil, nil, ref}
+	var refs []any
+	for _, ref := range fileRefs {
+		if ref != "" {
+			refs = append(refs, []any{nil, nil, ref})
 		}
+	}
+	if len(refs) > 0 {
 		inner[0] = []any{prompt, 0, nil, refs, nil, nil, 0}
 	} else {
 		inner[0] = []any{prompt, 0, nil, nil, nil, nil, 0}
