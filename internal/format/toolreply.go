@@ -145,7 +145,12 @@ func ToolCorrectiveNote(kind CannedKind, tutorial bool, toolChoice any, toolCall
 
 func requiredToolChoice(toolChoice any) bool {
 	if s, ok := toolChoice.(string); ok {
-		return s == "required"
+		return s == "required" || s == "any"
+	}
+	if m, ok := toolChoice.(map[string]any); ok {
+		if t, _ := m["type"].(string); t == "required" || t == "any" {
+			return true
+		}
 	}
 	_, named := requestedToolName(toolChoice)
 	return named
@@ -156,7 +161,13 @@ func requestedToolName(toolChoice any) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if t, _ := m["type"].(string); t != "" && t != "function" {
+	t, _ := m["type"].(string)
+	if t == "tool" {
+		if name, _ := m["name"].(string); name != "" {
+			return name, true
+		}
+	}
+	if t != "" && t != "function" && t != "tool" {
 		return "", false
 	}
 	fn, ok := m["function"].(map[string]any)
