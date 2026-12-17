@@ -2,6 +2,8 @@ name: Build & Release Windows (.exe)
 
 on:
   push:
+    branches:
+      - "main"
     tags:
       - "v*"
   workflow_dispatch:
@@ -37,8 +39,12 @@ jobs:
         run: |
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             TAG="${GITHUB_REF_NAME}"
-          else
+          elif [ -n "${{ github.event.inputs.tag }}" ]; then
             TAG="${{ github.event.inputs.tag }}"
+          elif [ -f VERSION ]; then
+            TAG="$(tr -d '[:space:]' < VERSION)"
+          else
+            TAG="v1.4.1-claude-v7"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
