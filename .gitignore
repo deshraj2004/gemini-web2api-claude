@@ -1,0 +1,7 @@
+# Local secrets & binaries (never commit)
+config.json
+cookie*.json
+!cookie.example.json
+*.exe
+*.zip
+gemini-web2api
