@@ -85,6 +85,20 @@ func main() {
 	}
 
 	app.Gem.EnsureModelsDiscovered()
+
+	cookieFiles := cfg.EffectiveCookieFiles()
+	if len(cookieFiles) > 0 && app.Gem.HasValidCookies() {
+		if capVal, hasXSRF := app.Gem.AccountCapacity(), app.Gem.HasXSRF(); capVal <= 1 || !hasXSRF {
+			log.Printf("Startup cookie check: capacity=%d, has_xsrf=%v; refreshing cookies and re-running otAQ7b...", capVal, hasXSRF)
+			if _, refreshErr := app.Gem.RefreshStartupIfNeeded(context.Background()); refreshErr != nil {
+				log.Printf("WARNING: Startup cookie refresh failed (non-fatal): %v", refreshErr)
+			} else {
+				log.Printf("Startup cookie refresh complete (capacity=%d, has_xsrf=%v, models=%d)",
+					app.Gem.AccountCapacity(), app.Gem.HasXSRF(), len(app.Gem.DiscoveredModels()))
+			}
+		}
+	}
+
 	if d := app.Gem.DiscoveredModels(); len(d) > 0 {
 		log.Printf("Discovered %d account models via otAQ7b", len(d))
 	}
@@ -94,16 +108,20 @@ func main() {
 		modelKeys = append(modelKeys, k)
 	}
 
-	cookieFiles := cfg.EffectiveCookieFiles()
 	cookieStatus := "none (anonymous)"
 	if len(cookieFiles) > 0 {
 		refreshNote := "auto-refresh off"
 		if cfg.CookieRefreshMin > 0 {
 			refreshNote = fmt.Sprintf("auto-refresh %dm", cfg.CookieRefreshMin)
 		}
-		cookieStatus = fmt.Sprintf("yes (%s; %d account(s), %s)", strings.Join(cookieFiles, ", "), len(cookieFiles), refreshNote)
-		if capVal := app.Gem.AccountCapacity(); capVal <= 1 {
-			log.Printf("WARNING: Cookie loaded (%s) but account capacity=%d (free/anonymous fallback). Check __Secure-1PSIDTS / __Secure-1PSIDCC.", cookieFiles[0], capVal)
+		info, loadErr := app.Gem.Cookies.Load()
+		if loadErr != nil || info.Cookie == "" {
+			log.Printf("WARNING: Cookie file configured (%s) could not be loaded (%v); running in anonymous mode.", cookieFiles[0], loadErr)
+		} else {
+			cookieStatus = fmt.Sprintf("yes (%s; %d account(s), %s)", strings.Join(cookieFiles, ", "), len(cookieFiles), refreshNote)
+			if capVal := app.Gem.AccountCapacity(); capVal <= 1 {
+				log.Printf("WARNING: Cookie loaded (%s) but account capacity=%d (free/anonymous fallback). Check __Secure-1PSIDTS / __Secure-1PSIDCC.", cookieFiles[0], capVal)
+			}
 		}
 	}
 

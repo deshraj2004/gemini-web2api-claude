@@ -6,8 +6,63 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/ikhsan3adi/gemini-web2api/internal/aistudio"
 	"github.com/ikhsan3adi/gemini-web2api/internal/models"
 )
+
+const modelCreatedAt = "2026-01-01T00:00:00Z"
+
+var claudeDisplayNames = map[string]string{
+	"claude-opus-4-6":   "Claude Opus 4.6",
+	"claude-sonnet-4-6": "Claude Sonnet 4.6",
+	"claude-haiku-4-5":  "Claude Haiku 4.5",
+}
+
+func modelDisplayName(id string) string {
+	if d, ok := claudeDisplayNames[id]; ok {
+		return d
+	}
+	return id
+}
+
+func buildModelObject(id, display, ownedBy, desc string) map[string]any {
+	if display == "" {
+		display = modelDisplayName(id)
+	}
+	return map[string]any{
+		"id":           id,
+		"type":         "model",
+		"object":       "model",
+		"display_name": display,
+		"created_at":   modelCreatedAt,
+		"created":      1700000000,
+		"owned_by":     ownedBy,
+		"description":  desc,
+	}
+}
+
+func (a *App) lookupKnownModel(id string) (ownedBy, desc string, ok bool) {
+	baseID := id
+	if idx := strings.LastIndex(id, "@think="); idx != -1 {
+		baseID = id[:idx]
+	}
+
+	if m, exists := models.MODELS[baseID]; exists {
+		return "google", m.Desc, true
+	}
+	for _, dm := range a.dynamicModels() {
+		if strings.EqualFold(dm.Name, baseID) {
+			return "google", dm.Desc, true
+		}
+	}
+	if mapped := a.mapModelName(id); mapped != id {
+		return "anthropic", fmt.Sprintf("Mapped to %s", mapped), true
+	}
+	if a.AIStudio != nil && a.AIStudio.Enabled() && aistudio.IsHaikuModel(id) {
+		return "anthropic", "Routed to Google AI Studio", true
+	}
+	return "", "", false
+}
 
 func (a *App) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
@@ -36,53 +91,30 @@ func (a *App) handleGetModel(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, http.StatusNotFound, "not_found_error", "model not found")
 		return
 	}
-	mapped := a.mapModelName(id)
-	displayNames := map[string]string{
-		"claude-opus-4-6":   "Claude Opus 4.6",
-		"claude-sonnet-4-6": "Claude Sonnet 4.6",
-		"claude-haiku-4-5":  "Claude Haiku 4.5",
+	ownedBy, desc, ok := a.lookupKnownModel(id)
+	if !ok {
+		writeAnthropicError(w, http.StatusNotFound, "not_found_error", fmt.Sprintf("model: %s", id))
+		return
 	}
-	display := displayNames[id]
-	if display == "" {
-		display = id
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":           id,
-		"type":         "model",
-		"object":       "model",
-		"display_name": display,
-		"created_at":   "2026-01-01T00:00:00Z",
-		"created":      1700000000,
-		"owned_by":     "anthropic",
-		"description":  fmt.Sprintf("Mapped to %s", mapped),
-	})
+	writeJSON(w, http.StatusOK, buildModelObject(id, modelDisplayName(id), ownedBy, desc))
 }
 
 func (a *App) handleModels(w http.ResponseWriter, r *http.Request) {
-	var data []map[string]any
+	data := make([]map[string]any, 0)
 	seen := make(map[string]bool)
 
 	// Expose mapped Claude model aliases first when configured in model_map.
 	if len(a.Cfg.ModelMap) > 0 {
-		standardClaude := []struct {
-			id      string
-			keyword string
-		}{
-			{id: "claude-opus-4-6", keyword: "opus"},
-			{id: "claude-sonnet-4-6", keyword: "sonnet"},
-			{id: "claude-haiku-4-5", keyword: "haiku"},
+		standardClaude := []string{
+			"claude-opus-4-6",
+			"claude-sonnet-4-6",
+			"claude-haiku-4-5",
 		}
-		for _, cm := range standardClaude {
-			mapped := a.mapModelName(cm.id)
-			if mapped != cm.id && !seen[cm.id] {
-				seen[cm.id] = true
-				data = append(data, map[string]any{
-					"id":          cm.id,
-					"object":      "model",
-					"created":     1700000000,
-					"owned_by":    "anthropic",
-					"description": fmt.Sprintf("Mapped to %s", mapped),
-				})
+		for _, id := range standardClaude {
+			mapped := a.mapModelName(id)
+			if mapped != id && !seen[id] {
+				seen[id] = true
+				data = append(data, buildModelObject(id, modelDisplayName(id), "anthropic", fmt.Sprintf("Mapped to %s", mapped)))
 			}
 		}
 
@@ -97,69 +129,41 @@ func (a *App) handleModels(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			seen[k] = true
-			data = append(data, map[string]any{
-				"id":          k,
-				"object":      "model",
-				"created":     1700000000,
-				"owned_by":    "anthropic",
-				"description": fmt.Sprintf("Mapped to %s", target),
-			})
+			data = append(data, buildModelObject(k, modelDisplayName(k), "anthropic", fmt.Sprintf("Mapped to %s", target)))
 		}
 	}
 
-	for name, m := range models.MODELS {
+	staticNames := make([]string, 0, len(models.MODELS))
+	for name := range models.MODELS {
+		staticNames = append(staticNames, name)
+	}
+	sort.Strings(staticNames)
+	for _, name := range staticNames {
 		if seen[name] {
 			continue
 		}
 		seen[name] = true
-		data = append(data, map[string]any{
-			"id":          name,
-			"object":      "model",
-			"created":     1700000000,
-			"owned_by":    "google",
-			"description": m.Desc,
-		})
+		data = append(data, buildModelObject(name, name, "google", models.MODELS[name].Desc))
 	}
 	for _, dm := range a.dynamicModels() {
 		if seen[dm.Name] {
 			continue
 		}
 		seen[dm.Name] = true
-		data = append(data, map[string]any{
-			"id":          dm.Name,
-			"object":      "model",
-			"created":     1700000000,
-			"owned_by":    "google",
-			"description": dm.Desc,
-		})
+		data = append(data, buildModelObject(dm.Name, dm.Name, "google", dm.Desc))
+	}
+
+	var firstID, lastID any
+	if len(data) > 0 {
+		firstID = data[0]["id"]
+		lastID = data[len(data)-1]["id"]
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"object": "list",
-		"data":   data,
-	})
-}
-
-func (a *App) handleGoogleModels(w http.ResponseWriter, r *http.Request) {
-	var modelList []map[string]any
-	for name, m := range models.MODELS {
-		modelList = append(modelList, map[string]any{
-			"name":                       "models/" + name,
-			"displayName":                name,
-			"description":                m.Desc,
-			"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent"},
-		})
-	}
-	for _, dm := range a.dynamicModels() {
-		modelList = append(modelList, map[string]any{
-			"name":                       "models/" + dm.Name,
-			"displayName":                dm.Name,
-			"description":                dm.Desc,
-			"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent"},
-		})
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"models": modelList,
+		"object":   "list",
+		"data":     data,
+		"has_more": false,
+		"first_id": firstID,
+		"last_id":  lastID,
 	})
 }

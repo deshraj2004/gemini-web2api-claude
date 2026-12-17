@@ -26,6 +26,7 @@ type Config struct {
 	APIKeys                []string          `json:"api_keys"`
 	Impersonate            string            `json:"impersonate"`
 	TemporaryChats         bool              `json:"temporary_chats"`
+	SmartToolBypass        bool              `json:"smart_tool_bypass"`
 	SessionEnabled         bool              `json:"session_enabled"`
 	MaxContextTokens       int               `json:"max_context_tokens"`
 	SessionRolloverRatio   float64           `json:"session_rollover_ratio"`
@@ -35,14 +36,16 @@ type Config struct {
 	MaxSessions            int               `json:"max_sessions"`
 
 	// Google AI Studio (official Gemini Developer API) routing for Haiku.
-	AIStudioAPIKeys       []string `json:"ai_studio_api_keys"`
-	AIStudioHaikuModels   []string `json:"ai_studio_haiku_models"`
-	AIStudioStripTools    bool     `json:"ai_studio_strip_tools"`
-	AIStudioGoogleSearch  bool     `json:"ai_studio_google_search"`
-	AIStudioCompactSystem bool     `json:"ai_studio_compact_system"`
-	AIStudioMaxHistory    int      `json:"ai_studio_max_history"`
-	AIStudioFallbackToWeb bool     `json:"ai_studio_fallback_to_web"`
-	AIStudioBaseURL       string   `json:"ai_studio_base_url"`
+	AIStudioAPIKeys           []string `json:"ai_studio_api_keys"`
+	AIStudioHaikuModels       []string `json:"ai_studio_haiku_models"`
+	AIStudioStripTools        bool     `json:"ai_studio_strip_tools"`
+	AIStudioGoogleSearch      bool     `json:"ai_studio_google_search"`
+	AIStudioCompactSystem     bool     `json:"ai_studio_compact_system"`
+	AIStudioMaxHistory        int      `json:"ai_studio_max_history"`
+	AIStudioFallbackToWeb     bool     `json:"ai_studio_fallback_to_web"`
+	AIStudioAttemptTimeoutSec int      `json:"ai_studio_attempt_timeout_sec"`
+	AIStudioGemmaTimeoutSec   int      `json:"ai_studio_gemma_timeout_sec"`
+	AIStudioBaseURL           string   `json:"ai_studio_base_url"`
 }
 
 func Default() Config {
@@ -69,6 +72,7 @@ func Default() Config {
 		APIKeys:                []string{},
 		Impersonate:            "",
 		TemporaryChats:         false,
+		SmartToolBypass:        true,
 		SessionEnabled:         true,
 		MaxContextTokens:       1000000,
 		SessionRolloverRatio:   0.85,
@@ -79,18 +83,20 @@ func Default() Config {
 
 		AIStudioAPIKeys: []string{},
 		AIStudioHaikuModels: []string{
-			"gemini-2.5-flash-lite",
-			"gemini-2.5-flash",
 			"gemini-3.5-flash-lite",
-			"gemma-4-26b-a4b-it",
-			"gemma-4-31b-it",
+			"gemini-4-hydrogen",
+			"gemini-3.8-flash",
+			"gemini-3.6-flash",
+			"gemini-3.1-flash-lite",
 		},
-		AIStudioStripTools:    true,
-		AIStudioGoogleSearch:  false,
-		AIStudioCompactSystem: true,
-		AIStudioMaxHistory:    10,
-		AIStudioFallbackToWeb: false,
-		AIStudioBaseURL:       "https://generativelanguage.googleapis.com",
+		AIStudioStripTools:        true,
+		AIStudioGoogleSearch:      false,
+		AIStudioCompactSystem:     true,
+		AIStudioMaxHistory:        10,
+		AIStudioFallbackToWeb:     true,
+		AIStudioAttemptTimeoutSec: 12,
+		AIStudioGemmaTimeoutSec:   8,
+		AIStudioBaseURL:           "https://generativelanguage.googleapis.com",
 	}
 }
 
@@ -123,22 +129,25 @@ func Load(path string) (Config, error) {
 		Proxy                  *string            `json:"proxy"`
 		APIKeys                *[]string          `json:"api_keys"`
 		Impersonate            *string            `json:"impersonate"`
-		TemporaryChats         *bool              `json:"temporary_chats"`
-		SessionEnabled         *bool              `json:"session_enabled"`
-		MaxContextTokens       *int               `json:"max_context_tokens"`
-		SessionRolloverRatio   *float64           `json:"session_rollover_ratio"`
-		CompressThresholdRatio *float64           `json:"compress_threshold_ratio"`
-		KeepRecentMessages     *int               `json:"keep_recent_messages"`
-		SessionTTLSec          *int               `json:"session_ttl_sec"`
-		MaxSessions            *int               `json:"max_sessions"`
-		AIStudioAPIKeys        *[]string          `json:"ai_studio_api_keys"`
-		AIStudioHaikuModels    *[]string          `json:"ai_studio_haiku_models"`
-		AIStudioStripTools     *bool              `json:"ai_studio_strip_tools"`
-		AIStudioGoogleSearch   *bool              `json:"ai_studio_google_search"`
-		AIStudioCompactSystem  *bool              `json:"ai_studio_compact_system"`
-		AIStudioMaxHistory     *int               `json:"ai_studio_max_history"`
-		AIStudioFallbackToWeb  *bool              `json:"ai_studio_fallback_to_web"`
-		AIStudioBaseURL        *string            `json:"ai_studio_base_url"`
+		TemporaryChats            *bool              `json:"temporary_chats"`
+		SmartToolBypass           *bool              `json:"smart_tool_bypass"`
+		SessionEnabled            *bool              `json:"session_enabled"`
+		MaxContextTokens          *int               `json:"max_context_tokens"`
+		SessionRolloverRatio      *float64           `json:"session_rollover_ratio"`
+		CompressThresholdRatio    *float64           `json:"compress_threshold_ratio"`
+		KeepRecentMessages        *int               `json:"keep_recent_messages"`
+		SessionTTLSec             *int               `json:"session_ttl_sec"`
+		MaxSessions               *int               `json:"max_sessions"`
+		AIStudioAPIKeys           *[]string          `json:"ai_studio_api_keys"`
+		AIStudioHaikuModels       *[]string          `json:"ai_studio_haiku_models"`
+		AIStudioStripTools        *bool              `json:"ai_studio_strip_tools"`
+		AIStudioGoogleSearch      *bool              `json:"ai_studio_google_search"`
+		AIStudioCompactSystem     *bool              `json:"ai_studio_compact_system"`
+		AIStudioMaxHistory        *int               `json:"ai_studio_max_history"`
+		AIStudioFallbackToWeb     *bool              `json:"ai_studio_fallback_to_web"`
+		AIStudioAttemptTimeoutSec *int               `json:"ai_studio_attempt_timeout_sec"`
+		AIStudioGemmaTimeoutSec   *int               `json:"ai_studio_gemma_timeout_sec"`
+		AIStudioBaseURL           *string            `json:"ai_studio_base_url"`
 	}
 
 	if err := json.Unmarshal(data, &aux); err != nil {
@@ -151,13 +160,13 @@ func Load(path string) (Config, error) {
 	if aux.Host != nil {
 		cfg.Host = *aux.Host
 	}
-	if aux.RetryAttempts != nil {
+	if aux.RetryAttempts != nil && *aux.RetryAttempts > 0 {
 		cfg.RetryAttempts = *aux.RetryAttempts
 	}
-	if aux.RetryDelaySec != nil {
+	if aux.RetryDelaySec != nil && *aux.RetryDelaySec >= 0 {
 		cfg.RetryDelaySec = *aux.RetryDelaySec
 	}
-	if aux.RequestTimeoutSec != nil {
+	if aux.RequestTimeoutSec != nil && *aux.RequestTimeoutSec > 0 {
 		cfg.RequestTimeoutSec = *aux.RequestTimeoutSec
 	}
 	if aux.GeminiBL != nil {
@@ -198,6 +207,9 @@ func Load(path string) (Config, error) {
 	}
 	if aux.TemporaryChats != nil {
 		cfg.TemporaryChats = *aux.TemporaryChats
+	}
+	if aux.SmartToolBypass != nil {
+		cfg.SmartToolBypass = *aux.SmartToolBypass
 	}
 	if aux.SessionEnabled != nil {
 		cfg.SessionEnabled = *aux.SessionEnabled
@@ -243,6 +255,12 @@ func Load(path string) (Config, error) {
 	}
 	if aux.AIStudioFallbackToWeb != nil {
 		cfg.AIStudioFallbackToWeb = *aux.AIStudioFallbackToWeb
+	}
+	if aux.AIStudioAttemptTimeoutSec != nil && *aux.AIStudioAttemptTimeoutSec > 0 {
+		cfg.AIStudioAttemptTimeoutSec = *aux.AIStudioAttemptTimeoutSec
+	}
+	if aux.AIStudioGemmaTimeoutSec != nil && *aux.AIStudioGemmaTimeoutSec > 0 {
+		cfg.AIStudioGemmaTimeoutSec = *aux.AIStudioGemmaTimeoutSec
 	}
 	if aux.AIStudioBaseURL != nil && strings.TrimSpace(*aux.AIStudioBaseURL) != "" {
 		cfg.AIStudioBaseURL = strings.TrimRight(strings.TrimSpace(*aux.AIStudioBaseURL), "/")

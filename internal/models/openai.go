@@ -1,13 +1,18 @@
 package models
 
 type OpenAIChatRequest struct {
-	Model         string          `json:"model"`
-	Messages      []OpenAIMessage `json:"messages"`
-	Tools         []OpenAITool    `json:"tools"`
-	ToolChoice    any             `json:"tool_choice"`
-	Stream        bool            `json:"stream"`
-	MaxTokens     int             `json:"max_tokens,omitempty"`
-	StopSequences []string        `json:"stop_sequences,omitempty"`
+	Model                  string          `json:"model"`
+	Messages               []OpenAIMessage `json:"messages"`
+	Tools                  []OpenAITool    `json:"tools"`
+	ToolChoice             any             `json:"tool_choice"`
+	Stream                 bool            `json:"stream"`
+	MaxTokens              int             `json:"max_tokens,omitempty"`
+	StopSequences          []string        `json:"stop_sequences,omitempty"`
+	Temperature            *float64        `json:"temperature,omitempty"`
+	TopP                   *float64        `json:"top_p,omitempty"`
+	TopK                   *int            `json:"top_k,omitempty"`
+	Metadata               map[string]any  `json:"metadata,omitempty"`
+	DisableParallelToolUse bool            `json:"disable_parallel_tool_use,omitempty"`
 }
 
 type OpenAIMessage struct {

@@ -19,6 +19,7 @@
   "api_keys": [],
   "impersonate": "",
   "temporary_chats": true,
+  "smart_tool_bypass": true,
   "session_enabled": true,
   "max_context_tokens": 1000000,
   "session_rollover_ratio": 0.85,
@@ -28,15 +29,17 @@
   "max_sessions": 1024,
   "ai_studio_api_keys": [],
   "ai_studio_haiku_models": [
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
     "gemini-3.5-flash-lite",
-    "gemma-4-26b-a4b-it",
-    "gemma-4-31b-it"
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite"
   ],
   "ai_studio_strip_tools": true,
   "ai_studio_google_search": false,
   "ai_studio_compact_system": true,
   "ai_studio_max_history": 10,
-  "ai_studio_fallback_to_web": false
+  "ai_studio_fallback_to_web": true,
+  "ai_studio_attempt_timeout_sec": 12,
+  "ai_studio_gemma_timeout_sec": 8
 }

@@ -210,10 +210,16 @@ func (a *App) uploadImages(images []format.Image) ([]string, error) {
 		return nil, nil
 	}
 
-	tokens := a.Tokens.Get()
+	var tokens multimodal.PageTokens
+	if a.Tokens != nil {
+		tokens = a.Tokens.Get()
+	}
 	var fileRefs []string
 
-	requester := a.Gem.HTTP
+	var requester gemini.Requester
+	if a.Gem != nil {
+		requester = a.Gem.HTTP
+	}
 	if requester == nil {
 		if a.HTTPClient != nil {
 			requester = a.HTTPClient
@@ -244,10 +250,18 @@ func (a *App) uploadImages(images []format.Image) ([]string, error) {
 		// Detect MIME from magic bytes if not set or generic.
 		mime := img.MIME
 		if mime == "" || mime == "image/png" {
-			mime = multimodal.DetectImageMime(data)
+			if len(data) >= 5 && string(data[:5]) == "%PDF-" {
+				mime = "application/pdf"
+			} else {
+				mime = multimodal.DetectImageMime(data)
+			}
 		}
 
-		ref, err := multimodal.UploadImage(requester, tokens, data, mime, a.Gem.Cookies, a.Cfg.AuthUser)
+		var cookies *gemini.CookieCache
+		if a.Gem != nil {
+			cookies = a.Gem.Cookies
+		}
+		ref, err := multimodal.UploadImage(requester, tokens, data, mime, cookies, a.Cfg.AuthUser)
 		if err != nil {
 			return nil, fmt.Errorf("image %d upload failed: %w", i, err)
 		}
