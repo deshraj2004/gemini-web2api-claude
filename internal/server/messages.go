@@ -1,20 +1,27 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ikhsan3adi/gemini-web2api/internal/aistudio"
+	"github.com/ikhsan3adi/gemini-web2api/internal/config"
 	"github.com/ikhsan3adi/gemini-web2api/internal/format"
+	"github.com/ikhsan3adi/gemini-web2api/internal/gemini"
 	"github.com/ikhsan3adi/gemini-web2api/internal/models"
 )
 
-const sseKeepAliveInterval = 12 * time.Second
+var sseKeepAliveInterval = 12 * time.Second
 
 type preparedAnthropicRequest struct {
 	chatReq   models.OpenAIChatRequest
@@ -38,6 +45,83 @@ func writeAnthropicError(w http.ResponseWriter, status int, errType, msg string)
 			"message": msg,
 		},
 	})
+}
+
+func writeMappedAnthropicError(w http.ResponseWriter, err error, prefix string) {
+	status, errType, retryAfter := mapUpstreamError(err)
+	if status == http.StatusTooManyRequests && retryAfter > 0 {
+		secs := int(math.Ceil(retryAfter.Seconds()))
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+	}
+	msg := err.Error()
+	if prefix != "" && status >= 500 && !strings.HasPrefix(msg, prefix) {
+		msg = prefix + msg
+	}
+	writeAnthropicError(w, status, errType, msg)
+}
+
+func writeSSEError(w http.ResponseWriter, err error) {
+	_, errType, _ := mapUpstreamError(err)
+	_ = writeSSEEvent(w, "error", map[string]any{
+		"type": "error",
+		"error": map[string]any{
+			"type":    errType,
+			"message": err.Error(),
+		},
+	})
+}
+
+type sseStreamWriter struct {
+	w      http.ResponseWriter
+	mu     sync.Mutex
+	stopCh chan struct{}
+	once   sync.Once
+	wg     sync.WaitGroup
+}
+
+func newSSEStreamWriter(w http.ResponseWriter) *sseStreamWriter {
+	return &sseStreamWriter{
+		w:      w,
+		stopCh: make(chan struct{}),
+	}
+}
+
+func (s *sseStreamWriter) WriteEvent(event string, data any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return writeSSEEvent(s.w, event, data)
+}
+
+func (s *sseStreamWriter) StartKeepAlive(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.stopCh:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_ = s.WriteEvent("ping", map[string]any{"type": "ping"})
+			}
+		}
+	}()
+}
+
+func (s *sseStreamWriter) StopKeepAlive() {
+	s.once.Do(func() {
+		close(s.stopCh)
+	})
+	s.wg.Wait()
 }
 
 func hasAskUserTool(tools []models.OpenAITool) bool {
@@ -95,15 +179,188 @@ func maybeInjectMermaidHint(chatReq *models.OpenAIChatRequest) {
 	}
 }
 
-func (a *App) prepareAnthropicRequest(r *http.Request, quiet bool) (*preparedAnthropicRequest, int, string, string) {
+func isWholeFiniteNumber(v any) (int, bool) {
+	f, ok := v.(float64)
+	if !ok || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+		return 0, false
+	}
+	return int(f), true
+}
+
+func isForcedToolChoice(raw any) bool {
+	if raw == nil {
+		return false
+	}
+	if s, ok := raw.(string); ok {
+		l := strings.ToLower(strings.TrimSpace(s))
+		return l == "any" || l == "required"
+	}
+	if m, ok := raw.(map[string]any); ok {
+		t := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", m["type"])))
+		return t == "any" || t == "tool"
+	}
+	return false
+}
+
+func validateAnthropicRequest(raw map[string]any, requireMaxTokens bool) (int, string, string) {
+	if rawModel, exists := raw["model"]; exists && rawModel != nil {
+		if _, ok := rawModel.(string); !ok {
+			return http.StatusBadRequest, "invalid_request_error", "model: must be a string"
+		}
+	}
+
+	if rawStream, exists := raw["stream"]; exists && rawStream != nil {
+		if _, ok := rawStream.(bool); !ok {
+			return http.StatusBadRequest, "invalid_request_error", "stream: must be a boolean"
+		}
+	}
+
+	var maxTokens int
+	hasMaxTokens := false
+	if mtRaw, exists := raw["max_tokens"]; exists && mtRaw != nil {
+		mt, ok := isWholeFiniteNumber(mtRaw)
+		if !ok || mt <= 0 {
+			return http.StatusBadRequest, "invalid_request_error", "max_tokens: must be a positive integer"
+		}
+		maxTokens = mt
+		hasMaxTokens = true
+	} else if requireMaxTokens {
+		return http.StatusBadRequest, "invalid_request_error", "max_tokens: Field required"
+	}
+
+	rawMsgs, ok := raw["messages"].([]any)
+	if !ok || len(rawMsgs) == 0 {
+		return http.StatusBadRequest, "invalid_request_error", "messages: must be a non-empty array"
+	}
+	for i, item := range rawMsgs {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("messages[%d]: must be an object", i)
+		}
+		role, ok := m["role"].(string)
+		if !ok || (role != "user" && role != "assistant") {
+			return http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("messages[%d].role: must be \"user\" or \"assistant\"", i)
+		}
+		content, exists := m["content"]
+		if !exists || content == nil {
+			return http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("messages[%d].content: Field required", i)
+		}
+		switch content.(type) {
+		case string, []any:
+		default:
+			return http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("messages[%d].content: must be a string or array", i)
+		}
+	}
+
+	var (
+		hasTemp bool
+		tempVal float64
+	)
+	if tempRaw, exists := raw["temperature"]; exists && tempRaw != nil {
+		t, ok := tempRaw.(float64)
+		if !ok || math.IsNaN(t) || math.IsInf(t, 0) || t < 0 || t > 1 {
+			return http.StatusBadRequest, "invalid_request_error", "temperature: must be between 0 and 1"
+		}
+		hasTemp = true
+		tempVal = t
+	}
+
+	if topPRaw, exists := raw["top_p"]; exists && topPRaw != nil {
+		p, ok := topPRaw.(float64)
+		if !ok || math.IsNaN(p) || math.IsInf(p, 0) || p < 0 || p > 1 {
+			return http.StatusBadRequest, "invalid_request_error", "top_p: must be between 0 and 1"
+		}
+	}
+
+	if topKRaw, exists := raw["top_k"]; exists && topKRaw != nil {
+		k, ok := isWholeFiniteNumber(topKRaw)
+		if !ok || k < 0 {
+			return http.StatusBadRequest, "invalid_request_error", "top_k: must be a non-negative integer"
+		}
+	}
+
+	if tcRaw, exists := raw["tool_choice"]; exists && tcRaw != nil {
+		switch tc := tcRaw.(type) {
+		case string:
+			l := strings.ToLower(strings.TrimSpace(tc))
+			if l != "auto" && l != "any" && l != "none" && l != "required" {
+				return http.StatusBadRequest, "invalid_request_error", "tool_choice: invalid string value"
+			}
+		case map[string]any:
+			t, _ := tc["type"].(string)
+			switch t {
+			case "auto", "any", "none":
+			case "tool":
+				name, _ := tc["name"].(string)
+				if strings.TrimSpace(name) == "" {
+					return http.StatusBadRequest, "invalid_request_error", "tool_choice.name: required when type is \"tool\""
+				}
+			default:
+				return http.StatusBadRequest, "invalid_request_error", "tool_choice.type: must be auto, any, tool, or none"
+			}
+		default:
+			return http.StatusBadRequest, "invalid_request_error", "tool_choice: invalid type"
+		}
+	}
+
+	if thRaw, exists := raw["thinking"]; exists && thRaw != nil {
+		th, ok := thRaw.(map[string]any)
+		if !ok {
+			return http.StatusBadRequest, "invalid_request_error", "thinking: must be an object"
+		}
+		tTypeStr, _ := th["type"].(string)
+		tType := strings.ToLower(strings.TrimSpace(tTypeStr))
+		switch tType {
+		case "disabled":
+		case "enabled":
+			budget, ok := isWholeFiniteNumber(th["budget_tokens"])
+			if !ok || budget < 1024 {
+				return http.StatusBadRequest, "invalid_request_error", "thinking.budget_tokens: must be an integer >= 1024"
+			}
+			if hasMaxTokens && maxTokens <= budget {
+				return http.StatusBadRequest, "invalid_request_error", "max_tokens must be greater than thinking.budget_tokens"
+			}
+			if hasTemp && tempVal != 1.0 {
+				return http.StatusBadRequest, "invalid_request_error", "temperature may only be set to 1 when thinking is enabled"
+			}
+			if isForcedToolChoice(raw["tool_choice"]) {
+				return http.StatusBadRequest, "invalid_request_error", "thinking is not compatible with forced tool_choice (any or tool)"
+			}
+		case "adaptive":
+			if hasTemp && tempVal != 1.0 {
+				return http.StatusBadRequest, "invalid_request_error", "temperature may only be set to 1 when thinking is enabled"
+			}
+			if isForcedToolChoice(raw["tool_choice"]) {
+				return http.StatusBadRequest, "invalid_request_error", "thinking is not compatible with forced tool_choice (any or tool)"
+			}
+		default:
+			return http.StatusBadRequest, "invalid_request_error", "thinking.type: must be enabled, adaptive, or disabled"
+		}
+	}
+
+	return 0, "", ""
+}
+
+func (a *App) prepareAnthropicRequest(r *http.Request, countTokensOnly bool) (*preparedAnthropicRequest, int, string, string) {
 	bodyBytes, err := io.ReadAll(r.Body)
-	if err != nil || len(bodyBytes) == 0 {
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return nil, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds maximum allowed size"
+		}
+		return nil, http.StatusBadRequest, "invalid_request_error", "invalid JSON"
+	}
+	if len(bodyBytes) == 0 {
 		return nil, http.StatusBadRequest, "invalid_request_error", "invalid JSON"
 	}
 
 	var raw map[string]any
-	if err := json.Unmarshal(bodyBytes, &raw); err != nil {
+	if err := json.Unmarshal(bodyBytes, &raw); err != nil || raw == nil {
 		return nil, http.StatusBadRequest, "invalid_request_error", "invalid JSON"
+	}
+
+	if status, errType, errMsg := validateAnthropicRequest(raw, !countTokensOnly); status != 0 {
+		return nil, status, errType, errMsg
 	}
 
 	chatReq, err := format.AnthropicToChatRequest(raw)
@@ -129,8 +386,9 @@ func (a *App) prepareAnthropicRequest(r *http.Request, quiet bool) (*preparedAnt
 		}
 	}
 
-	willUseAIStudio := a.AIStudio != nil && a.AIStudio.Enabled() && aistudio.IsHaikuModel(modelStr)
-	if !quiet && a.Logf != nil && !willUseAIStudio {
+	willUseAIStudio := a.AIStudio != nil && a.AIStudio.Enabled() && aistudio.IsHaikuModel(modelStr) &&
+		!(a.Cfg.AIStudioFallbackToWeb && a.AIStudio.AllKeysUnavailable())
+	if !countTokensOnly && a.Logf != nil && !willUseAIStudio {
 		mapped := a.mapModelName(modelStr)
 		if mapped != modelStr || effortLabel != "" {
 			if effortLabel != "" {
@@ -203,17 +461,24 @@ func (a *App) handleMessagesAIStudioWithSSEState(w http.ResponseWriter, r *http.
 		var (
 			started    bool
 			totalChars int
+			sw         = newSSEStreamWriter(w)
 		)
+		if sseAlreadyStarted {
+			sw.StartKeepAlive(r.Context(), sseKeepAliveInterval)
+		}
+		defer sw.StopKeepAlive()
+
 		res, err := a.AIStudio.Generate(r.Context(), prep.chatReq, func(delta string) error {
 			if !started {
 				if !sseAlreadyStarted {
 					if !startSSE(w) {
 						return errors.New("client disconnected")
 					}
+					sw.StartKeepAlive(r.Context(), sseKeepAliveInterval)
 				}
 				started = true
-				emitAnthropicMessageStart(w, msgID, respModel, prep.estTokens, 0)
-				_ = writeSSEEvent(w, "content_block_start", map[string]any{
+				_ = sw.WriteEvent("message_start", buildAnthropicMessageStartPayload(msgID, respModel, prep.estTokens, 0))
+				_ = sw.WriteEvent("content_block_start", map[string]any{
 					"type":  "content_block_start",
 					"index": 0,
 					"content_block": map[string]any{
@@ -223,7 +488,7 @@ func (a *App) handleMessagesAIStudioWithSSEState(w http.ResponseWriter, r *http.
 				})
 			}
 			totalChars += len(delta)
-			return writeSSEEvent(w, "content_block_delta", map[string]any{
+			return sw.WriteEvent("content_block_delta", map[string]any{
 				"type":  "content_block_delta",
 				"index": 0,
 				"delta": map[string]any{
@@ -232,25 +497,31 @@ func (a *App) handleMessagesAIStudioWithSSEState(w http.ResponseWriter, r *http.
 				},
 			})
 		})
+		sw.StopKeepAlive()
+
 		if err != nil {
-			if !started && a.Cfg.AIStudioFallbackToWeb {
+			if !started && !sseAlreadyStarted && a.Cfg.AIStudioFallbackToWeb && aistudio.IsHaikuModel(prep.chatReq.Model) {
 				if a.Logf != nil {
-					a.Logf("AI Studio failed (%v), falling back to Gemini Web", err)
+					if errors.Is(err, aistudio.ErrAllKeysExhausted) {
+						a.Logf("AI Studio all keys exhausted/cooldown (%v), falling back immediately to Gemini Web (%s)", err, prep.resolved.Name)
+					} else {
+						a.Logf("AI Studio failed (%v), falling back to Gemini Web", err)
+					}
 				}
 				return false
 			}
 			if started || sseAlreadyStarted {
-				_ = writeSSEEvent(w, "error", map[string]any{
+				_, errType, _ := mapUpstreamError(err)
+				_ = sw.WriteEvent("error", map[string]any{
 					"type": "error",
 					"error": map[string]any{
-						"type":    "api_error",
+						"type":    errType,
 						"message": err.Error(),
 					},
 				})
 				return true
 			}
-			status, errType := mapAIStudioError(err)
-			writeAnthropicError(w, status, errType, err.Error())
+			writeMappedAnthropicError(w, err, "")
 			return true
 		}
 
@@ -261,7 +532,7 @@ func (a *App) handleMessagesAIStudioWithSSEState(w http.ResponseWriter, r *http.
 
 		nextIdx := 0
 		if started {
-			_ = writeSSEEvent(w, "content_block_stop", map[string]any{
+			_ = sw.WriteEvent("content_block_stop", map[string]any{
 				"type":  "content_block_stop",
 				"index": 0,
 			})
@@ -272,9 +543,9 @@ func (a *App) handleMessagesAIStudioWithSSEState(w http.ResponseWriter, r *http.
 					return true
 				}
 			}
-			emitAnthropicMessageStart(w, msgID, respModel, maxInt(res.InputTokens, prep.estTokens), 0)
+			_ = sw.WriteEvent("message_start", buildAnthropicMessageStartPayload(msgID, respModel, maxInt(res.InputTokens, prep.estTokens), 0))
 			if len(res.ToolCalls) == 0 {
-				_ = writeSSEEvent(w, "content_block_start", map[string]any{
+				_ = sw.WriteEvent("content_block_start", map[string]any{
 					"type":  "content_block_start",
 					"index": 0,
 					"content_block": map[string]any{
@@ -282,7 +553,7 @@ func (a *App) handleMessagesAIStudioWithSSEState(w http.ResponseWriter, r *http.
 						"text": "",
 					},
 				})
-				_ = writeSSEEvent(w, "content_block_stop", map[string]any{
+				_ = sw.WriteEvent("content_block_stop", map[string]any{
 					"type":  "content_block_stop",
 					"index": 0,
 				})
@@ -294,17 +565,21 @@ func (a *App) handleMessagesAIStudioWithSSEState(w http.ResponseWriter, r *http.
 			if strings.TrimSpace(argsJSON) == "" {
 				argsJSON = "{}"
 			}
-			_ = writeSSEEvent(w, "content_block_start", map[string]any{
+			toolID := tc.ID
+			if !strings.HasPrefix(toolID, "toolu_") {
+				toolID = "toolu_" + format.RandHex(12)
+			}
+			_ = sw.WriteEvent("content_block_start", map[string]any{
 				"type":  "content_block_start",
 				"index": nextIdx,
 				"content_block": map[string]any{
 					"type":  "tool_use",
-					"id":    tc.ID,
+					"id":    toolID,
 					"name":  tc.Function.Name,
 					"input": map[string]any{},
 				},
 			})
-			_ = writeSSEEvent(w, "content_block_delta", map[string]any{
+			_ = sw.WriteEvent("content_block_delta", map[string]any{
 				"type":  "content_block_delta",
 				"index": nextIdx,
 				"delta": map[string]any{
@@ -312,7 +587,7 @@ func (a *App) handleMessagesAIStudioWithSSEState(w http.ResponseWriter, r *http.
 					"partial_json": argsJSON,
 				},
 			})
-			_ = writeSSEEvent(w, "content_block_stop", map[string]any{
+			_ = sw.WriteEvent("content_block_stop", map[string]any{
 				"type":  "content_block_stop",
 				"index": nextIdx,
 			})
@@ -326,26 +601,45 @@ func (a *App) handleMessagesAIStudioWithSSEState(w http.ResponseWriter, r *http.
 		if stopReason == "" {
 			stopReason = "end_turn"
 		}
-		emitAnthropicMessageEnd(w, stopReason, outTok)
+		_ = sw.WriteEvent("message_delta", map[string]any{
+			"type": "message_delta",
+			"delta": map[string]any{
+				"stop_reason":   stopReason,
+				"stop_sequence": nil,
+			},
+			"usage": map[string]any{
+				"output_tokens": outTok,
+			},
+		})
+		_ = sw.WriteEvent("message_stop", map[string]any{
+			"type": "message_stop",
+		})
 		return true
 	}
 
 	res, err := a.AIStudio.Generate(r.Context(), prep.chatReq, nil)
 	if err != nil {
-		if a.Cfg.AIStudioFallbackToWeb {
+		if a.Cfg.AIStudioFallbackToWeb && aistudio.IsHaikuModel(prep.chatReq.Model) {
 			if a.Logf != nil {
-				a.Logf("AI Studio failed (%v), falling back to Gemini Web", err)
+				if errors.Is(err, aistudio.ErrAllKeysExhausted) {
+					a.Logf("AI Studio all keys exhausted/cooldown (%v), falling back immediately to Gemini Web (%s)", err, prep.resolved.Name)
+				} else {
+					a.Logf("AI Studio failed (%v), falling back to Gemini Web", err)
+				}
 			}
 			return false
 		}
-		status, errType := mapAIStudioError(err)
-		writeAnthropicError(w, status, errType, err.Error())
+		writeMappedAnthropicError(w, err, "")
 		return true
 	}
 
 	if a.Logf != nil {
 		a.Logf("AI Studio routed: %s -> %s (key=#%d, search=%v, tools_stripped=%v)",
 			respModel, res.ModelUsed, res.KeyIndex+1, a.Cfg.AIStudioGoogleSearch, a.Cfg.AIStudioStripTools)
+	}
+
+	if res.ModelUsed != "" {
+		w.Header().Set("X-Resolved-Model", res.ModelUsed)
 	}
 
 	inTok := res.InputTokens
@@ -378,21 +672,47 @@ func (a *App) handleMessagesAIStudioWithSSEState(w http.ResponseWriter, r *http.
 	return true
 }
 
-func mapAIStudioError(err error) (int, string) {
+func mapUpstreamError(err error) (int, string, time.Duration) {
+	if isSessionValidationError(err) {
+		return http.StatusBadRequest, "invalid_request_error", 0
+	}
 	var apiErr *aistudio.APIError
 	if errors.As(err, &apiErr) {
-		switch apiErr.StatusCode {
-		case http.StatusTooManyRequests:
-			return http.StatusTooManyRequests, "rate_limit_error"
-		case http.StatusUnauthorized, http.StatusForbidden:
-			return http.StatusUnauthorized, "authentication_error"
-		case http.StatusBadRequest:
-			return http.StatusBadRequest, "invalid_request_error"
-		case http.StatusServiceUnavailable:
-			return 529, "overloaded_error"
-		}
+		st, tp := mapHTTPStatusToAnthropic(apiErr.StatusCode)
+		return st, tp, apiErr.RetryAfter
 	}
-	return http.StatusBadGateway, "api_error"
+	var ue *gemini.UpstreamError
+	if errors.As(err, &ue) && ue.Kind == "http" {
+		st, tp := mapHTTPStatusToAnthropic(ue.Status)
+		return st, tp, 0
+	}
+	return http.StatusBadGateway, "api_error", 0
+}
+
+func mapHTTPStatusToAnthropic(statusCode int) (int, string) {
+	switch statusCode {
+	case http.StatusBadRequest:
+		return http.StatusBadRequest, "invalid_request_error"
+	case http.StatusUnauthorized:
+		return http.StatusUnauthorized, "authentication_error"
+	case http.StatusForbidden:
+		return http.StatusForbidden, "permission_error"
+	case http.StatusNotFound:
+		return http.StatusNotFound, "not_found_error"
+	case http.StatusRequestEntityTooLarge:
+		return http.StatusRequestEntityTooLarge, "request_too_large"
+	case http.StatusTooManyRequests:
+		return http.StatusTooManyRequests, "rate_limit_error"
+	case http.StatusServiceUnavailable, 529:
+		return 529, "overloaded_error"
+	default:
+		return http.StatusBadGateway, "api_error"
+	}
+}
+
+func mapAIStudioError(err error) (int, string) {
+	status, errType, _ := mapUpstreamError(err)
+	return status, errType
 }
 
 func maxInt(a, b int) int {
@@ -413,9 +733,23 @@ func (a *App) handleMessages(w http.ResponseWriter, r *http.Request) {
 	inputTokens := prep.estTokens
 	respModel := anthropicResponseModel(prep.chatReq.Model, prep.resolved.Name)
 
-	// Route Claude Haiku exclusively to Google AI Studio when configured.
+	if shouldBypassTools(a.Cfg, prep.chatReq) {
+		if a.Logf != nil {
+			a.Logf("Smart tool bypass: omitted %d tools for plain Q&A turn", len(prep.chatReq.Tools))
+		}
+		prep.chatReq.Tools = nil
+		prep.chatReq.ToolChoice = nil
+		prep.chatReq.DisableParallelToolUse = false
+	}
+
+	// Route Claude Haiku exclusively to Google AI Studio when configured,
+	// unless all AI Studio keys are in cooldown and Gemini Web fallback is enabled.
 	if a.AIStudio != nil && a.AIStudio.Enabled() && aistudio.IsHaikuModel(prep.chatReq.Model) {
-		if a.handleMessagesAIStudio(w, r, msgID, respModel, prep) {
+		if a.Cfg.AIStudioFallbackToWeb && a.AIStudio.AllKeysUnavailable() {
+			if a.Logf != nil {
+				a.Logf("AI Studio all keys in cooldown/unavailable, falling back immediately to Gemini Web (%s)", prep.resolved.Name)
+			}
+		} else if a.handleMessagesAIStudio(w, r, msgID, respModel, prep) {
 			return
 		}
 	}
@@ -427,13 +761,14 @@ func (a *App) handleMessages(w http.ResponseWriter, r *http.Request) {
 	isToolNone := isStr && strChoice == "none"
 
 	if prep.chatReq.Stream && (len(prep.chatReq.Tools) == 0 || isToolNone) {
-		a.streamAnthropicLive(w, r, msgID, respModel, prep.resolved, prep.chatReq, inputTokens)
+		a.streamAnthropicLive(w, r, msgID, respModel, prep, inputTokens)
 		return
 	}
 
 	var (
 		text       string
 		plan       *SessionPlan
+		newMeta    gemini.SessionMeta
 		genErr     error
 		sseStarted bool
 	)
@@ -443,14 +778,15 @@ func (a *App) handleMessages(w http.ResponseWriter, r *http.Request) {
 		// generates the buffered tool response so clients never hang or timeout.
 		sseStarted = startSSE(w)
 		type genResult struct {
-			text string
-			plan *SessionPlan
-			err  error
+			text    string
+			plan    *SessionPlan
+			newMeta gemini.SessionMeta
+			err     error
 		}
 		done := make(chan genResult, 1)
 		go func() {
-			t, p, e := a.generateWithSession(w, r, prep.resolved, prep.chatReq)
-			done <- genResult{text: t, plan: p, err: e}
+			t, p, m, e := a.generateWithSession(r, prep.resolved, prep.chatReq)
+			done <- genResult{text: t, plan: p, newMeta: m, err: e}
 		}()
 
 		ticker := time.NewTicker(sseKeepAliveInterval)
@@ -459,7 +795,7 @@ func (a *App) handleMessages(w http.ResponseWriter, r *http.Request) {
 		for {
 			select {
 			case res := <-done:
-				text, plan, genErr = res.text, res.plan, res.err
+				text, plan, newMeta, genErr = res.text, res.plan, res.newMeta, res.err
 				break waitLoop
 			case <-ticker.C:
 				if sseStarted {
@@ -470,7 +806,7 @@ func (a *App) handleMessages(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else {
-		text, plan, genErr = a.generateWithSession(w, r, prep.resolved, prep.chatReq)
+		text, plan, newMeta, genErr = a.generateWithSession(r, prep.resolved, prep.chatReq)
 	}
 
 	if genErr != nil {
@@ -487,21 +823,15 @@ func (a *App) handleMessages(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if sseStarted {
-			_ = writeSSEEvent(w, "error", map[string]any{
-				"type": "error",
-				"error": map[string]any{
-					"type":    "api_error",
-					"message": genErr.Error(),
-				},
-			})
+			writeSSEError(w, genErr)
 			return
 		}
-		if isSessionValidationError(genErr) {
-			writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", genErr.Error())
-		} else {
-			writeAnthropicError(w, http.StatusBadGateway, "api_error", fmt.Sprintf("upstream error: %v", genErr))
-		}
+		writeMappedAnthropicError(w, genErr, "upstream error: ")
 		return
+	}
+
+	if !sseStarted {
+		setSessionHeaders(w, plan, newMeta)
 	}
 
 	cacheReadTokens := 0
@@ -580,7 +910,10 @@ func buildAnthropicContentBlocks(text string, toolCalls []models.OpenAIToolCall)
 		if err := json.Unmarshal([]byte(argsStr), &inputObj); err != nil {
 			inputObj = map[string]any{}
 		}
-		toolID := "toolu_" + format.RandHex(12)
+		toolID := tc.ID
+		if !strings.HasPrefix(toolID, "toolu_") {
+			toolID = "toolu_" + format.RandHex(12)
+		}
 		blocks = append(blocks, map[string]any{
 			"type":  "tool_use",
 			"id":    toolID,
@@ -607,7 +940,7 @@ func estimateAnthropicOutputTokens(text string, rawArgs []string) int {
 	return totalChars / 4
 }
 
-func emitAnthropicMessageStart(w http.ResponseWriter, msgID, modelName string, inputTokens, cacheReadTokens int) {
+func buildAnthropicMessageStartPayload(msgID, modelName string, inputTokens, cacheReadTokens int) map[string]any {
 	usage := map[string]any{
 		"input_tokens":  inputTokens,
 		"output_tokens": 0,
@@ -615,7 +948,7 @@ func emitAnthropicMessageStart(w http.ResponseWriter, msgID, modelName string, i
 	if cacheReadTokens > 0 {
 		usage["cache_read_input_tokens"] = cacheReadTokens
 	}
-	_ = writeSSEEvent(w, "message_start", map[string]any{
+	return map[string]any{
 		"type": "message_start",
 		"message": map[string]any{
 			"id":            msgID,
@@ -627,7 +960,11 @@ func emitAnthropicMessageStart(w http.ResponseWriter, msgID, modelName string, i
 			"stop_sequence": nil,
 			"usage":         usage,
 		},
-	})
+	}
+}
+
+func emitAnthropicMessageStart(w http.ResponseWriter, msgID, modelName string, inputTokens, cacheReadTokens int) {
+	_ = writeSSEEvent(w, "message_start", buildAnthropicMessageStartPayload(msgID, modelName, inputTokens, cacheReadTokens))
 }
 
 func emitAnthropicMessageEnd(w http.ResponseWriter, stopReason string, outputTokens int) {
@@ -646,10 +983,14 @@ func emitAnthropicMessageEnd(w http.ResponseWriter, stopReason string, outputTok
 	})
 }
 
-func (a *App) streamAnthropicLive(w http.ResponseWriter, r *http.Request, msgID, respModel string, resolved models.Resolved, chatReq models.OpenAIChatRequest, inputTokens int) {
+func (a *App) streamAnthropicLive(w http.ResponseWriter, r *http.Request, msgID, respModel string, prep *preparedAnthropicRequest, inputTokens int) {
 	var totalChars int
+	sw := newSSEStreamWriter(w)
+	defer sw.StopKeepAlive()
+	tagFilter := format.NewWebTagStreamFilter(false)
+
 	_, started, emitErr := a.streamWithSession(
-		w, r, resolved, chatReq,
+		w, r, prep.resolved, prep.chatReq,
 		func(plan *SessionPlan) bool {
 			if !startSSE(w) {
 				return false
@@ -662,8 +1003,8 @@ func (a *App) streamAnthropicLive(w http.ResponseWriter, r *http.Request, msgID,
 				}
 				inTok = plan.PromptTokens
 			}
-			emitAnthropicMessageStart(w, msgID, respModel, inTok, cacheRead)
-			_ = writeSSEEvent(w, "content_block_start", map[string]any{
+			_ = sw.WriteEvent("message_start", buildAnthropicMessageStartPayload(msgID, respModel, inTok, cacheRead))
+			_ = sw.WriteEvent("content_block_start", map[string]any{
 				"type":  "content_block_start",
 				"index": 0,
 				"content_block": map[string]any{
@@ -671,42 +1012,60 @@ func (a *App) streamAnthropicLive(w http.ResponseWriter, r *http.Request, msgID,
 					"text": "",
 				},
 			})
+			sw.StartKeepAlive(r.Context(), sseKeepAliveInterval)
 			return true
 		},
 		func(delta string) error {
-			totalChars += len(delta)
-			return writeSSEEvent(w, "content_block_delta", map[string]any{
+			clean := tagFilter.Feed(delta)
+			if clean == "" {
+				return nil
+			}
+			totalChars += len(clean)
+			return sw.WriteEvent("content_block_delta", map[string]any{
 				"type":  "content_block_delta",
 				"index": 0,
 				"delta": map[string]any{
 					"type": "text_delta",
-					"text": delta,
+					"text": clean,
 				},
 			})
 		},
 	)
+	sw.StopKeepAlive()
 
 	if emitErr != nil {
 		if !started {
-			if isSessionValidationError(emitErr) {
-				writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", emitErr.Error())
-			} else {
-				writeAnthropicError(w, http.StatusBadGateway, "api_error", fmt.Sprintf("upstream error: %v", emitErr))
+			if hasMultimodalAttachment(prep.chatReq) && a.AIStudio != nil && a.AIStudio.Enabled() {
+				if a.Logf != nil {
+					a.Logf("Multimodal stream fallback: routing %s attachment via AI Studio inlineData (web err: %v)", respModel, emitErr)
+				}
+				if a.handleMessagesAIStudioWithSSEState(w, r, msgID, respModel, prep, false) {
+					return
+				}
 			}
+			writeMappedAnthropicError(w, emitErr, "upstream error: ")
 			return
 		}
-		a.Logf("Messages stream error: %v", emitErr)
-		_ = writeSSEEvent(w, "error", map[string]any{
-			"type": "error",
-			"error": map[string]any{
-				"type":    "api_error",
-				"message": emitErr.Error(),
-			},
-		})
+		if a.Logf != nil {
+			a.Logf("Messages stream error: %v", emitErr)
+		}
+		writeSSEError(w, emitErr)
 		return
 	}
 
-	_ = writeSSEEvent(w, "content_block_stop", map[string]any{
+	if tail, _ := tagFilter.Flush(); tail != "" {
+		totalChars += len(tail)
+		_ = sw.WriteEvent("content_block_delta", map[string]any{
+			"type":  "content_block_delta",
+			"index": 0,
+			"delta": map[string]any{
+				"type": "text_delta",
+				"text": tail,
+			},
+		})
+	}
+
+	_ = sw.WriteEvent("content_block_stop", map[string]any{
 		"type":  "content_block_stop",
 		"index": 0,
 	})
@@ -779,4 +1138,148 @@ func streamAnthropicBlocks(w http.ResponseWriter, alreadyStarted bool, msgID, mo
 	}
 
 	emitAnthropicMessageEnd(w, stopReason, outputTokens)
+}
+
+var (
+	reBypassSystemReminder = regexp.MustCompile(`(?is)<system-reminder\b[^>]*>.*?</system-reminder>`)
+	reBypassPathOrURL      = regexp.MustCompile(`(?i)(?:https?://|(?:^|[\s"'(\[])(?:~/|\.{1,2}[\\/]|[a-z]:[\\/]|/(?:users|home|tmp|var|etc|opt|usr|src|app|workspace)/|[a-z0-9_.-]+(?:/[a-z0-9_.-]+)+(?:\.[a-z0-9]{1,8}|/))|[a-z0-9_-]\.(?:go|ts|tsx|js|jsx|mjs|cjs|py|rs|java|kt|c|cc|cpp|h|hpp|cs|rb|php|sh|bash|zsh|ps1|bat|cmd|json|yaml|yml|toml|ini|env|md|txt|sql|html|css|scss|xml|lock|log|csv|pdf|png|jpg|jpeg|webp|svg|wasm|exe|dll|so|dylib)\b)`)
+	reBypassActionIntent   = regexp.MustCompile(`(?i)\b(?:read|write|edit|modify|update|patch|create|delete|remove|unlink|rename|move|mkdir|rmdir|chmod|chown|inspect|check|verify|run|exec|execute|build|compile|lint|format|install|uninstall|deploy|commit|push|pull|checkout|merge|rebase|diff|grep|glob|find|search|locate|list|ls|cat|curl|wget|fetch|scrape|browse|click|navigate|screenshot|debug|fix|refactor|implement|scaffold|open|save|look\s+at|bash|shell|terminal|cli|cmd|powershell|command|commands|script|scripts|git|github|mcp|tool|tools|subagent|filesystem|codebase|repository|repo|directory|directories|folder|folders|workspace|localhost|127\.0\.0\.1|go\s+test|go\s+build|npm|pnpm|yarn|pip|cargo|pytest|jest|vitest)\b|\b(?:this|the|my|our|a|new|existing)\s+(?:file|files|code|program|app|project|config|package|module|function|class|test|tests)\b`)
+	reBypassBareAction     = regexp.MustCompile(`(?i)^(?:yes|yeah|yep|ok|okay|sure|go\s+ahead|proceed|continue|do\s+it|apply|try\s+again|retry|run\s+it|fix\s+it)[.!?\s]*$`)
+)
+
+func shouldBypassTools(cfg config.Config, chatReq models.OpenAIChatRequest) bool {
+	if !cfg.SmartToolBypass || len(chatReq.Tools) == 0 {
+		return false
+	}
+	if !isAutoOrEmptyToolChoice(chatReq.ToolChoice) {
+		return false
+	}
+	if hasToolHistoryInMessages(chatReq.Messages) {
+		return false
+	}
+	userText, ok := latestUserTextForIntent(chatReq.Messages)
+	if !ok {
+		return false
+	}
+	return isPlainInformationalPrompt(userText)
+}
+
+func isAutoOrEmptyToolChoice(raw any) bool {
+	if raw == nil {
+		return true
+	}
+	switch v := raw.(type) {
+	case string:
+		s := strings.ToLower(strings.TrimSpace(v))
+		return s == "" || s == "auto"
+	case map[string]any:
+		t, _ := v["type"].(string)
+		s := strings.ToLower(strings.TrimSpace(t))
+		return s == "" || s == "auto"
+	default:
+		return false
+	}
+}
+
+func hasToolHistoryInMessages(msgs []models.OpenAIMessage) bool {
+	for _, m := range msgs {
+		if strings.EqualFold(strings.TrimSpace(m.Role), "tool") || m.ToolCallID != "" || len(m.ToolCalls) > 0 {
+			return true
+		}
+		switch cl := m.Content.(type) {
+		case []any:
+			for _, item := range cl {
+				if blk, ok := item.(map[string]any); ok {
+					t, _ := blk["type"].(string)
+					if t == "tool_use" || t == "tool_result" {
+						return true
+					}
+				}
+			}
+		case []map[string]any:
+			for _, blk := range cl {
+				t, _ := blk["type"].(string)
+				if t == "tool_use" || t == "tool_result" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func latestUserTextForIntent(msgs []models.OpenAIMessage) (string, bool) {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if !strings.EqualFold(strings.TrimSpace(msgs[i].Role), "user") {
+			continue
+		}
+		var raw string
+		switch c := msgs[i].Content.(type) {
+		case string:
+			raw = c
+		case []any:
+			var parts []string
+			for _, item := range c {
+				switch v := item.(type) {
+				case string:
+					if v != "" {
+						parts = append(parts, v)
+					}
+				case map[string]any:
+					t, _ := v["type"].(string)
+					switch t {
+					case "text", "input_text", "output_text":
+						if txt, _ := v["text"].(string); txt != "" {
+							parts = append(parts, txt)
+						}
+					case "image", "image_url", "input_image", "document":
+						return "", false
+					}
+				}
+			}
+			raw = strings.Join(parts, "\n")
+		case []map[string]any:
+			var parts []string
+			for _, v := range c {
+				t, _ := v["type"].(string)
+				switch t {
+				case "text", "input_text", "output_text":
+					if txt, _ := v["text"].(string); txt != "" {
+						parts = append(parts, txt)
+					}
+				case "image", "image_url", "input_image", "document":
+					return "", false
+				}
+			}
+			raw = strings.Join(parts, "\n")
+		default:
+			return "", false
+		}
+
+		cleaned := strings.TrimSpace(reBypassSystemReminder.ReplaceAllString(raw, ""))
+		if cleaned == "" {
+			return "", false
+		}
+		return cleaned, true
+	}
+	return "", false
+}
+
+func isPlainInformationalPrompt(text string) bool {
+	if len(text) == 0 || len(text) > 1500 {
+		return false
+	}
+	if strings.Contains(text, "```") {
+		return false
+	}
+	if reBypassBareAction.MatchString(text) {
+		return false
+	}
+	if reBypassPathOrURL.MatchString(text) {
+		return false
+	}
+	if reBypassActionIntent.MatchString(text) {
+		return false
+	}
+	return true
 }

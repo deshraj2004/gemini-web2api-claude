@@ -29,24 +29,6 @@ type DynamicModel struct {
 }
 
 var MODELS = map[string]Model{
-	"gemini-4-argon": {
-		Mode:   8,
-		Think:  4,
-		Header: "95a4c0abcba24364",
-		Desc:   "Frontier model for complex tasks (Gemini 4 Argon, requires Google AI Pro cookie)",
-	},
-	"argon": {
-		Mode:   8,
-		Think:  4,
-		Header: "95a4c0abcba24364",
-		Desc:   "Alias for gemini-4-argon",
-	},
-	"gemini-4": {
-		Mode:   8,
-		Think:  4,
-		Header: "95a4c0abcba24364",
-		Desc:   "Alias for gemini-4-argon",
-	},
 	"gemini-4-hydrogen": {
 		Mode:   1,
 		Think:  4,
@@ -185,8 +167,25 @@ func Resolve(modelName, defaultName string, dynamic ...DynamicModel) (Resolved, 
 			}, nil
 		}
 		log.Printf("Unknown model '%s', falling back to '%s'", modelName, defaultName)
-		modelName = defaultName
-		cfg = MODELS[defaultName]
+		if defCfg, ok := MODELS[defaultName]; ok {
+			modelName = defaultName
+			cfg = defCfg
+		} else if dm, ok := lookupDynamic(defaultName, dynamic); ok {
+			thinkMode := 4
+			if thinkOverride != nil {
+				thinkMode = *thinkOverride
+			}
+			return Resolved{
+				Name:     dm.Name,
+				Mode:     dm.Mode,
+				Think:    thinkMode,
+				Header:   dm.Ticket,
+				Fallback: true,
+			}, nil
+		} else {
+			modelName = DefaultModelName
+			cfg = MODELS[DefaultModelName]
+		}
 		fallback = true
 	}
 

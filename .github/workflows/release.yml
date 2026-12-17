@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.4.1-claude-v7)"
+        description: "Release tag (e.g. v1.4.1-claude-v8)"
         required: true
-        default: "v1.4.1-claude-v7"
+        default: "v1.4.1-claude-v8"
 
 permissions:
   contents: write
@@ -44,7 +44,7 @@ jobs:
           elif [ -f VERSION ]; then
             TAG="$(tr -d '[:space:]' < VERSION)"
           else
-            TAG="v1.4.1-claude-v7"
+            TAG="v1.4.1-claude-v8"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
@@ -58,7 +58,7 @@ jobs:
             -ldflags="-s -w -X main.Version=${VERSION}" \
             -o dist/gemini-web2api.exe .
           cp dist/gemini-web2api.exe dist/pkg/
-          cp config.example.json README.md LICENSE dist/pkg/
+          cp config.example.json README.md LICENSE start.bat dist/pkg/
           (cd dist/pkg && zip -r "../gemini-web2api_${VERSION}_windows_amd64.zip" .)
           (cd dist && sha256sum gemini-web2api.exe "gemini-web2api_${VERSION}_windows_amd64.zip" > checksums.txt)
 

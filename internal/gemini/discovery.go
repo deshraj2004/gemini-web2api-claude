@@ -1,6 +1,7 @@
 package gemini
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -38,50 +39,75 @@ func (c *Client) DiscoveredModels() []DiscoveredModel {
 }
 
 func (c *Client) EnsureModelsDiscovered() {
-	if c.Cookies == nil {
-		return
+	_ = c.ensureModelsDiscovered(false)
+}
+
+func (c *Client) ensureModelsDiscovered(force bool) error {
+	cc := c.activeCookieCache()
+	if cc == nil {
+		return nil
 	}
-	info, err := c.Cookies.Load()
-	if err != nil || info.Cookie == "" {
-		return
+	info, err := cc.Load()
+	if err != nil {
+		if cc.File() != "" {
+			c.logf("Model discovery skipped (cookie load failed for %q): %v", cc.File(), err)
+		}
+		return err
+	}
+	if info.Cookie == "" {
+		return nil
 	}
 
 	c.discMu.Lock()
 	defer c.discMu.Unlock()
 
-	c.modelsMu.RLock()
-	hasDiscovered := len(c.discovered) > 0
-	c.modelsMu.RUnlock()
-	if hasDiscovered {
-		return
-	}
+	if !force {
+		c.modelsMu.RLock()
+		hasDiscovered := len(c.discovered) > 0
+		c.modelsMu.RUnlock()
+		if hasDiscovered {
+			return nil
+		}
 
-	if !c.lastDiscFail.IsZero() && time.Since(c.lastDiscFail) < 60*time.Second {
-		return
+		if !c.lastDiscFail.IsZero() && time.Since(c.lastDiscFail) < 60*time.Second {
+			return nil
+		}
 	}
 
 	models, err := c.DiscoverModels()
 	if err != nil {
 		c.lastDiscFail = time.Now()
-		c.Logf("Dynamic model discovery failed: %v", err)
-		return
+		c.logf("Dynamic model discovery failed: %v", err)
+		return err
 	}
 	c.lastDiscFail = time.Time{}
 	hasSAPISID := info.SAPISID != ""
 	hasXSRF := c.resolveXSRF(info) != ""
-	c.Logf("Discovered %d account models (capacity=%d, field=%d, has_sapisid=%v, has_xsrf=%v, auth_user=%q)", len(models), c.accountCap, c.accountCapFld, hasSAPISID, hasXSRF, c.Cfg.AuthUser)
+	c.modelsMu.RLock()
+	capVal := c.accountCap
+	capFld := c.accountCapFld
+	c.modelsMu.RUnlock()
+	c.logf("Discovered %d account models (capacity=%d, field=%d, has_sapisid=%v, has_xsrf=%v, auth_user=%q)", len(models), capVal, capFld, hasSAPISID, hasXSRF, c.Cfg.AuthUser)
 	for i, dm := range models {
-		c.Logf("  -> discovered[%d]: display=%q id=%q mode=%d", i, dm.Display, dm.ID, dm.Number)
+		c.logf("  -> discovered[%d]: display=%q id=%q mode=%d", i, dm.Display, dm.ID, dm.Number)
 	}
+	return nil
 }
 
 func (c *Client) DiscoverModels() ([]DiscoveredModel, error) {
-	if c.Cookies == nil {
+	cc := c.activeCookieCache()
+	if cc == nil {
 		return nil, nil
 	}
-	cookieInfo, err := c.Cookies.Load()
-	if err != nil || cookieInfo.Cookie == "" {
+	cookieInfo, err := cc.Load()
+	if err != nil {
+		return nil, err
+	}
+	if cookieInfo.Cookie == "" {
 		return nil, nil
+	}
+	if c.HTTP == nil {
+		return nil, fmt.Errorf("HTTP client is nil")
 	}
 
 	authUser := c.Cfg.AuthUser
@@ -116,7 +142,10 @@ func (c *Client) DiscoverModels() ([]DiscoveredModel, error) {
 		form.Set("at", xsrf)
 	}
 
-	req, err := http.NewRequest("POST", endpoint, strings.NewReader(form.Encode()))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +167,11 @@ func (c *Client) DiscoverModels() ([]DiscoveredModel, error) {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("batchexecute status %d", resp.StatusCode)
+		return nil, &UpstreamError{
+			Status: resp.StatusCode,
+			Kind:   "http",
+			Msg:    fmt.Sprintf("batchexecute status %d", resp.StatusCode),
+		}
 	}
 
 	partBody := findRPCBody(string(body), "otAQ7b")

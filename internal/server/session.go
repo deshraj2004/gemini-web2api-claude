@@ -835,21 +835,22 @@ func (a *App) hasActiveCookies() bool {
 	return err == nil && info.Cookie != ""
 }
 
-func (a *App) generateWithSession(w http.ResponseWriter, r *http.Request, resolved models.Resolved, chatReq models.OpenAIChatRequest) (string, *SessionPlan, error) {
-	release, err := a.Sessions.AcquireLock(r, resolved.Name, chatReq, a.hasActiveCookies())
+func (a *App) generateWithSession(r *http.Request, resolved models.Resolved, chatReq models.OpenAIChatRequest) (string, *SessionPlan, gemini.SessionMeta, error) {
+	hasCookies := a.hasActiveCookies()
+	release, err := a.Sessions.AcquireLock(r, resolved.Name, chatReq, hasCookies)
 	if err != nil {
-		return "", nil, err
+		return "", nil, gemini.SessionMeta{}, err
 	}
 	defer release()
 
-	plan, err := a.Sessions.Prepare(r, resolved.Name, chatReq, a.hasActiveCookies())
+	plan, err := a.Sessions.Prepare(r, resolved.Name, chatReq, hasCookies)
 	if err != nil {
-		return "", nil, err
+		return "", nil, gemini.SessionMeta{}, err
 	}
 
 	fileRefs, err := a.uploadImages(plan.Images)
 	if err != nil {
-		return "", nil, err
+		return "", nil, gemini.SessionMeta{}, err
 	}
 
 	gemOpt := gemini.ModelOptions{
@@ -880,7 +881,10 @@ func (a *App) generateWithSession(w http.ResponseWriter, r *http.Request, resolv
 		}
 	}
 	if err != nil {
-		return "", nil, err
+		return "", nil, gemini.SessionMeta{}, err
+	}
+	if strings.TrimSpace(text) == "" {
+		return "", nil, gemini.SessionMeta{}, &gemini.UpstreamError{Kind: "bard", Msg: "empty response from Gemini Web"}
 	}
 
 	commit := true
@@ -899,6 +903,9 @@ func (a *App) generateWithSession(w http.ResponseWriter, r *http.Request, resolv
 			if retryErr != nil {
 				a.Logf("Corrective tool retry failed: %v", retryErr)
 				commit = false
+			} else if strings.TrimSpace(retryText) == "" {
+				a.Logf("Corrective tool retry returned empty text")
+				commit = false
 			} else {
 				text = retryText
 				newMeta = retryNewMeta
@@ -912,8 +919,7 @@ func (a *App) generateWithSession(w http.ResponseWriter, r *http.Request, resolv
 	if commit {
 		a.Sessions.Commit(plan, newMeta, text)
 	}
-	setSessionHeaders(w, plan, newMeta)
-	return text, plan, nil
+	return text, plan, newMeta, nil
 }
 
 func toolChoiceDisabled(toolChoice any) bool {
@@ -936,13 +942,14 @@ func (a *App) streamWithSession(
 	onStart func(plan *SessionPlan) bool,
 	onDelta func(delta string) error,
 ) (*SessionPlan, bool, error) {
-	release, err := a.Sessions.AcquireLock(r, resolved.Name, chatReq, a.hasActiveCookies())
+	hasCookies := a.hasActiveCookies()
+	release, err := a.Sessions.AcquireLock(r, resolved.Name, chatReq, hasCookies)
 	if err != nil {
 		return nil, false, err
 	}
 	defer release()
 
-	plan, err := a.Sessions.Prepare(r, resolved.Name, chatReq, a.hasActiveCookies())
+	plan, err := a.Sessions.Prepare(r, resolved.Name, chatReq, hasCookies)
 	if err != nil {
 		return nil, false, err
 	}
@@ -994,12 +1001,8 @@ func (a *App) streamWithSession(
 		return plan, started, err
 	}
 
-	if !started {
-		setSessionHeaders(w, plan, newMeta)
-		if !onStart(plan) {
-			return plan, false, fmt.Errorf("streaming unsupported")
-		}
-		started = true
+	if !started || fullBuf.Len() == 0 {
+		return plan, started, &gemini.UpstreamError{Kind: "bard", Msg: "empty stream response from Gemini Web"}
 	}
 
 	a.Sessions.Commit(plan, newMeta, fullBuf.String())

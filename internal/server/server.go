@@ -33,9 +33,13 @@ func createHTTPClient(cfg config.Config) *http.Client {
 	} else {
 		transport.Proxy = http.ProxyFromEnvironment
 	}
+	timeout := time.Duration(cfg.RequestTimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
 	return &http.Client{
 		Transport: transport,
-		Timeout:   30 * time.Second,
+		Timeout:   timeout,
 	}
 }
 
